@@ -2,7 +2,7 @@ const PubNub = (setup) => {
     for (let key of Object.keys(setup)) PubNub[key] = setup[key];
 };
 
-(async ()=>{ 
+(async ()=>{
 'use strict';
 
 const defaultSubkey  = 'demo';
@@ -10,6 +10,8 @@ const defaultPubkey  = 'demo';
 const defaultChannel = 'pubnub';
 const defaultOrigin  = 'ps.pndsn.com';
 const defaultUUID    = `uuid-${+new Date()}`;
+const MIN_RETRY      = 1000;    // ms before the first reconnect
+const MAX_RETRY      = 30000;   // ms, longest wait between reconnects
 
 const subscribe = PubNub.subscribe = (setup={}) => {
     let subkey     = setup.subkey     || PubNub.subscribeKey || defaultSubkey;
@@ -22,16 +24,16 @@ const subscribe = PubNub.subscribe = (setup={}) => {
     let filterExp  = `${filter?'&filter-expr=':''}${encodeURIComponent(filter)}`;
     let params     = `auth=${authkey}${filterExp}`;
     let decoder    = new TextDecoder();
-    let boundry    = /[\n]/g;
-    let resolver   = null;
-    let promissory = () => new Promise(resolve => resolver = (data) => resolve(data) ); 
-    let receiver   = promissory();
-    let reader     = null;
-    let response   = null;
     let buffer     = '';
+    let reader     = null;
+    let retry      = MIN_RETRY;
     let subscribed = true;
     let controller = new AbortController();
     let signal     = controller.signal;
+
+    // Messages waiting to be read, and the consumer waiting for one (if any)
+    let queue  = [];
+    let waiter = null;
 
     // Prepare Channel List
     if (!PubNub.channels) PubNub.channels = [];
@@ -46,79 +48,111 @@ const subscribe = PubNub.subscribe = (setup={}) => {
         }
     }
     else {
-        // Already Subscribed to this channel
+        // Already subscribed to this channel
         return PubNub.subscription;
+    }
+
+    // Every message goes to the callback and into the queue, in order
+    function deliver(m) {
+        messages(m);
+        if (waiter) {
+            const resolve = waiter;
+            waiter = null;
+            resolve(m);
+        }
+        else {
+            queue.push(m);
+        }
     }
 
     // Start Stream
     startStream();
 
     async function startStream() {
-        let channels = PubNub.channels.join(',');
-        let uri = `https://${origin}/stream/${subkey}/${channels}/0/${timetoken}`;
-        buffer  = '';
+        const channels = PubNub.channels.join(',');
+        const uri = `https://${origin}/stream/${subkey}/${channels}/0/${timetoken}`;
+        buffer = '';
 
-        try      { response = await fetch(`${uri}?${params}`, {signal}) }
-        catch(e) { console.error(e); return continueStream(1000)        }
+        try {
+            const response = await fetch(`${uri}?${params}`, { signal });
+            if (!response.ok) throw new Error(`stream HTTP ${response.status}`);
+            reader = response.body.getReader();
+        }
+        catch (e) {
+            if (!subscribed) return;           // stopped on purpose
+            console.warn(`${e.message || e}; retrying in ${retry} ms`);
+            return continueStream();
+        }
 
-        try      { reader = response.body.getReader()            }
-        catch(e) { console.error(e); return continueStream(1000) }
-
-        try      { readStream()                                  }
-        catch(e) { console.error(e); return continueStream(1000) }
+        readStream();
     }
 
-    function continueStream(delay) {
+    // Reconnect with exponential backoff
+    function continueStream() {
         if (!subscribed) return;
-        setTimeout( () => startStream(), delay || 1 );
+        const delay = retry;
+        retry = Math.min(retry * 2, MAX_RETRY);
+        setTimeout(() => startStream(), delay);
     }
 
     async function readStream() {
-        let chunk   = await reader.read().catch(error => {
-            console.error(error);
-            continueStream();
-        });
-        if (!chunk) return;
+        let chunk;
+        try {
+            chunk = await reader.read();
+        }
+        catch (e) {
+            if (!subscribed) return;           // stopped on purpose
+            console.warn('stream read failed:', e.message || e);
+            return continueStream();
+        }
 
-        buffer   += decoder.decode(chunk.value || new Uint8Array);
-        let parts = buffer.split(boundry);
+        if (chunk.done) return continueStream();   // server closed the connection
 
-        parts.forEach( (message, num) => {
-            if (!message) return;
+        retry = MIN_RETRY;                         // working again, reset the backoff
+        buffer += decoder.decode(chunk.value, { stream: true });
+
+        const lines = buffer.split('\n');
+        buffer = '';
+        for (let i = 0; i < lines.length; i++) {
+            if (!lines[i].trim()) continue;
+            let json;
             try {
-                let jsonmsg = JSON.parse(message);
-                if (jsonmsg[1]) setup.timetoken = timetoken = jsonmsg[1];
-
-                // Send message to receivers/callbacks
-                jsonmsg[0].forEach(m => {
-                    messages(m);
-                    resolver(m);
-                    receiver = promissory();
-                });
-
-                // Free successfully consumed message
-                parts[num] = '';
-                buffer = parts.filter(p => p).join('\n');
+                json = JSON.parse(lines[i]);
             }
-            catch(error) {
-                // Typically chunk is unfinished JSON in buffer.
-                console.error(error, message, num);
+            catch (e) {
+                // Unfinished JSON: keep it and the rest until more data arrives
+                buffer = lines.slice(i).join('\n');
+                break;
             }
-        });
+            if (json[1]) setup.timetoken = timetoken = json[1];
+            json[0].forEach(deliver);
+        }
 
-        if (!chunk.done) readStream();
-        else             continueStream();
+        if (subscribed) readStream();
     }
 
     // Subscription Structure
     async function* subscription() {
-        while (subscribed) yield await receiver;
+        while (subscribed) {
+            if (queue.length) {
+                yield queue.shift();
+                continue;
+            }
+            const m = await new Promise(resolve => waiter = resolve);
+            if (m === null || !subscribed) break;   // unsubscribed while waiting
+            yield m;
+        }
     }
 
     subscription.messages    = receiver => messages = setup.messages = receiver;
     subscription.unsubscribe = () => {
         subscribed = false;
         controller.abort();
+        if (waiter) {                                // wake a waiting consumer so its loop ends
+            const resolve = waiter;
+            waiter = null;
+            resolve(null);
+        }
     };
 
     return (PubNub.subscription = subscription);
@@ -137,8 +171,15 @@ const publish = PubNub.publish = async (setup={}) => {
     let params    = `auth=${authkey}&meta=${encodeURIComponent(JSON.stringify(metadata))}`;
     let payload   = { method: 'POST', body: JSON.stringify(message) };
 
-    try      { return await fetch(`${uri}?${params}`, payload) }
-    catch(e) { return false }
+    try {
+        const res = await fetch(`${uri}?${params}`, payload);
+        if (!res.ok) console.warn('publish failed:', res.status, await res.text());
+        return res;
+    }
+    catch (e) {
+        console.warn('publish error:', e);
+        return false;
+    }
 };
 
 })();

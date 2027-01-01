@@ -84,7 +84,7 @@ const audioCapture = window.audioCapture = data => {
 
         recorder.start(timeslice);
     })
-    .catch(e => console.error(e));
+    .catch(e => console.error('microphone error:', e));
 };
 
 // ---------- Receive ----------
@@ -93,6 +93,7 @@ let mediaSource   = null;
 let sourceBuffer  = null;
 let audioElement  = null;
 const queue       = [];
+let started       = false;   // True once a header has been accepted
 
 const isWebmHeader = buf => {
     const b = new Uint8Array(buf, 0, 4);
@@ -120,12 +121,21 @@ const initPlayer = () => {
     mediaSource.addEventListener('sourceopen', () => {
         sourceBuffer = mediaSource.addSourceBuffer(mimeType);
         sourceBuffer.addEventListener('updateend', pump);
-        audioElement.play().catch(() => {}); // Autoplay may need a user gesture
         pump();
     });
 };
 
-let started = false;   // True once a header has been accepted
+// Call this from a click handler so the browser allows audio to play
+audioCapture.unlock = () => {
+    if (!mediaSource) initPlayer();
+    audioElement.play().catch(e => console.warn('playback blocked:', e));
+};
+
+// Call this when switching channels: drop clips from the old channel
+audioCapture.reset = () => {
+    started = false;
+    queue.length = 0;
+};
 
 audioCapture.play = async (audioData) => {
     const buffer = await (await fetch(audioData)).arrayBuffer();
