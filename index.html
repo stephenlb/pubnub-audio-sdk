@@ -1,33 +1,67 @@
 <div>PubNub Aduio API.</div>
 <div>Broadcast to millions in milliseconds.</div>
 
+<select id="channel-select"></select>
+
 <script src="pubnub-stream.js"></script>
 <script src="audio.js"></script>
 <script>(async()=>{
 'use strict';
 
 const myId = +new Date();
+const CHANNEL_COUNT = 10;
+const DEFAULT_CHANNEL = 3;
+let currentChannel = `audio-channel-${DEFAULT_CHANNEL}`;
+
 PubNub({
     publishKey   : 'demo'
 ,   subscribeKey : 'demo'
-,   channel      : 'audio-channel-3'
+,   channel      : currentChannel
 ,   metadata     : { id : myId }
 ,   filter       : `id != ${myId}`
 //,   filter       : `id == ${myId}`
 });
 
+// Build the channel selector (numbers only)
+const select = document.getElementById('channel-select');
+for (let i = 1; i <= CHANNEL_COUNT; i++) {
+    const option = document.createElement('option');
+    option.value = i;
+    option.textContent = i;
+    if (i === DEFAULT_CHANNEL) option.selected = true;
+    select.appendChild(option);
+}
+
 // Send Audio Stream
 audioCapture(async audio => {
-    await PubNub.publish({ message: {
-          id    : myId
-        , audio : audio
-    }});
+    await PubNub.publish({
+        channel : currentChannel,
+        message : {
+              id    : myId
+            , audio : audio
+        }
+    });
 });
 
-// Recieve Audio Stream
-const subscription = PubNub.subscribe();
-for await (let message of subscription()) {
-    audioCapture.play(message.audio);
+// Receive Audio Stream
+let listenToken = 0;
+
+async function listen(channel) {
+    const token = ++listenToken;
+    const subscription = PubNub.subscribe({ channel });
+    for await (let message of subscription()) {
+        if (token !== listenToken) break; // a newer channel was picked
+        audioCapture.play(message.audio);
+    }
 }
+
+select.addEventListener('change', () => {
+    const oldChannel = currentChannel;
+    currentChannel = `audio-channel-${select.value}`;
+    PubNub.unsubscribe({ channel: oldChannel });
+    listen(currentChannel);
+});
+
+listen(currentChannel);
 
 })();</script>
